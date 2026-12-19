@@ -224,7 +224,7 @@ bool KKEngine::imeKey(const KKKey& k) {
     if (k.code == KC_CHAR && (k.caps || (k.shift && alpha))) {
         clearReading(); composition.clear();
         char c = k.ch;
-        if (alpha) c = (k.caps && k.shift) ? char(k.base - 32) : k.base;
+        if (alpha) c = (k.caps && !k.shift) ? char(k.base - 32) : k.base;   // Caps Lock: uppercase; Caps Lock + Shift: lowercase
         commitText(ustr(1, char16_t(c)), false);
         return true;
     }

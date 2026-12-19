@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <stdarg.h>
 #include <ole2.h>
 #include <olectl.h>
 #include <msctf.h>
@@ -17,6 +18,8 @@
 static const CLSID CLSID_KeyKeyTSF = {0x7c1e3b52, 0x9a64, 0x4f0b, {0x8e, 0x21, 0x5d, 0x3a, 0x6b, 0x0f, 0x4c, 0x11}};
 // {7C1E3B53-9A64-4F0B-8E21-5D3A6B0F4C11}
 static const GUID GUID_KeyKeyProfile = {0x7c1e3b53, 0x9a64, 0x4f0b, {0x8e, 0x21, 0x5d, 0x3a, 0x6b, 0x0f, 0x4c, 0x11}};
+// {7C1E3B54-9A64-4F0B-8E21-5D3A6B0F4C11}
+static const GUID GUID_ShiftToggle = {0x7c1e3b54, 0x9a64, 0x4f0b, {0x8e, 0x21, 0x5d, 0x3a, 0x6b, 0x0f, 0x4c, 0x11}};
 static const wchar_t kDescription[] = L"\x5947\x6469\x6CE8\x97F3 (TSF)";   // 奇摩注音 (TSF)
 static const LANGID kLangId = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL);
 static const wchar_t kWndClass[] = L"KeyKeyTSFCandidateWindow";
@@ -56,6 +59,33 @@ static void regSet(const wchar_t* name, DWORD v) {
         RegSetValueExW(hk, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
         RegCloseKey(hk);
     }
+}
+
+// Diagnostic log: %LOCALAPPDATA%\KeyKeyTSF\kktsf.log (kept under 256 KB)
+static void Log(const wchar_t* fmt, ...) {
+    wchar_t dir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    if (!n || n >= MAX_PATH - 40) return;
+    lstrcatW(dir, L"\\KeyKeyTSF");
+    CreateDirectoryW(dir, nullptr);
+    wchar_t path[MAX_PATH]; lstrcpyW(path, dir); lstrcatW(path, L"\\kktsf.log");
+    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 256 * 1024) {
+        CloseHandle(f);
+        f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    wchar_t exe[MAX_PATH] = L"?"; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const wchar_t* base = exe; for (const wchar_t* p = exe; *p; p++) if (*p == L'\\') base = p + 1;
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t msg[600], line[800];
+    va_list ap; va_start(ap, fmt); wvsprintfW(msg, fmt, ap); va_end(ap);
+    wsprintfW(line, L"%04d-%02d-%02d %02d:%02d:%02d [%s %lu] %s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, base, GetCurrentProcessId(), msg);
+    char utf8[2400]; int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    DWORD w; if (len > 1) WriteFile(f, utf8, (DWORD)(len - 1), &w, nullptr);
+    CloseHandle(f);
 }
 
 static std::wstring W(const ustr& s) { return std::wstring(s.begin(), s.end()); }
@@ -205,6 +235,8 @@ public:
     STDMETHODIMP Activate(ITfThreadMgr* tm, TfClientId tid) { return ActivateEx(tm, tid, 0); }
     STDMETHODIMP ActivateEx(ITfThreadMgr* tm, TfClientId tid, DWORD) {
         EnsureData();
+        chinese_ = true; keyLogs_ = 0;
+        Log(L"activate (data %s)", g_data.bpmf.empty() ? L"MISSING" : L"ok");
         threadMgr_ = tm; threadMgr_->AddRef();
         clientId_ = tid;
         ITfSource* src = nullptr;
@@ -215,7 +247,13 @@ public:
         }
         ITfKeystrokeMgr* ks = nullptr;
         if (SUCCEEDED(tm->QueryInterface(IID_ITfKeystrokeMgr, (void**)&ks))) {
-            ks->AdviseKeyEventSink(tid, static_cast<ITfKeyEventSink*>(this), TRUE);
+            HRESULT hr = ks->AdviseKeyEventSink(tid, static_cast<ITfKeyEventSink*>(this), TRUE);
+            if (FAILED(hr)) Log(L"AdviseKeyEventSink failed hr=0x%08lX", (unsigned long)hr);
+            // Shift tap toggles Chinese/English. TSF itself detects a Shift press and release with nothing in between.
+            TF_PRESERVEDKEY pk; pk.uVKey = VK_SHIFT; pk.uModifiers = TF_MOD_ON_KEYUP;
+            static const wchar_t desc[] = L"Chinese/English";
+            hr = ks->PreserveKey(tid, GUID_ShiftToggle, &pk, desc, (ULONG)lstrlenW(desc));
+            if (FAILED(hr)) Log(L"PreserveKey(Shift) failed hr=0x%08lX", (unsigned long)hr);
             ks->Release();
         }
         engine_.reset();
@@ -228,10 +266,14 @@ public:
         candWin_.destroy();
         symWin_.destroy();
         bar_.destroy();
-        if (composition_) { composition_->Release(); composition_ = nullptr; }
+        dropComposition();
         if (threadMgr_) {
             ITfKeystrokeMgr* ks = nullptr;
-            if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, (void**)&ks))) { ks->UnadviseKeyEventSink(clientId_); ks->Release(); }
+            if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, (void**)&ks))) {
+                TF_PRESERVEDKEY pk; pk.uVKey = VK_SHIFT; pk.uModifiers = TF_MOD_ON_KEYUP;
+                ks->UnpreserveKey(GUID_ShiftToggle, &pk);
+                ks->UnadviseKeyEventSink(clientId_); ks->Release();
+            }
             ITfSource* src = nullptr;
             if (threadSinkCookie_ != TF_INVALID_COOKIE && SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, (void**)&src))) {
                 src->UnadviseSink(threadSinkCookie_);
@@ -259,13 +301,13 @@ public:
     STDMETHODIMP OnKillThreadFocus() { abandon(); bar_.hide(); return S_OK; }
 
     // status bar actions
-    bool isChinese() { return getCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1) != 0; }
+    bool isChinese() const { return chinese_; }
     bool isSimplified() const { return engine_.simplified; }
     void toggleMode() {
-        bool chinese = !isChinese();
+        chinese_ = !chinese_;
         clearComposition();
-        setCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, chinese ? 1 : 0);
-        regSet(L"Chinese", chinese ? 1 : 0);
+        setCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, chinese_ ? 1 : 0);   // keeps the system indicator in step
+        Log(L"mode -> %s", chinese_ ? L"Chinese" : L"English");
         bar_.refresh();
     }
     void toggleSimplified() { engine_.simplified = !engine_.simplified; regSet(L"Simplified", engine_.simplified ? 1 : 0); bar_.refresh(); }
@@ -280,17 +322,21 @@ public:
     STDMETHODIMP OnTestKeyDown(ITfContext* ctx, WPARAM w, LPARAM l, BOOL* eaten) {
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
-        trackShift(w, l);
-        if (isDisabled(ctx)) return S_OK;
+        noteShift(w, l);
+        if (isDisabled(ctx)) {
+            if (keyLogs_ < 12 && w >= 'A' && w <= 'Z') { keyLogs_++; Log(L"key %c passed through: %s", (wchar_t)w, chinese_ ? L"field disables input methods" : L"English mode"); }
+            return S_OK;
+        }
         if (symbolKey(w, false)) { *eaten = TRUE; return S_OK; }
         KKEngine probe = engine_;                      // decide on a copy; state is unchanged
         *eaten = probe.handleKey(makeKey(w, l)) ? TRUE : FALSE;
+        if (keyLogs_ < 12 && w >= 'A' && w <= 'Z') { keyLogs_++; Log(L"key %c -> %s", (wchar_t)w, *eaten ? L"handled" : L"passed through"); }
         return S_OK;
     }
     STDMETHODIMP OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM l, BOOL* eaten) {
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
-        trackShift(w, l);
+        noteShift(w, l);
         if (isDisabled(ctx)) return S_OK;
         if (symbolKey(w, true)) { *eaten = TRUE; return S_OK; }
         KKKey k = makeKey(w, l);
@@ -304,13 +350,26 @@ public:
         apply(ctx);
         return S_OK;
     }
-    STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM w, LPARAM, BOOL* eaten) { if (eaten) *eaten = FALSE; shiftReleased(w); return S_OK; }
-    STDMETHODIMP OnKeyUp(ITfContext*, WPARAM w, LPARAM, BOOL* eaten) { if (eaten) *eaten = FALSE; shiftReleased(w); return S_OK; }
-    STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) { if (eaten) *eaten = FALSE; return S_OK; }
+    STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* eaten) { if (eaten) *eaten = FALSE; return S_OK; }
+    STDMETHODIMP OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* eaten) { if (eaten) *eaten = FALSE; return S_OK; }
+    STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID g, BOOL* eaten) {
+        if (eaten) *eaten = FALSE;
+        if (IsEqualGUID(g, GUID_ShiftToggle)) {
+            if (eaten) *eaten = TRUE;
+            // Shift was used together with another key (Shift + digit for associated phrases, Shift + , for punctuation):
+            // the key was consumed by this input method, so TSF did not see it. Do not switch.
+            DWORD now = GetTickCount();
+            bool combo = shiftDownTick_ ? (shiftComboTick_ >= shiftDownTick_) : (now - shiftComboTick_ < 1500);
+            if (shiftComboTick_ && combo) Log(L"Shift released after Shift+key: no switch");
+            else toggleMode();
+            shiftDownTick_ = 0;
+        }
+        return S_OK;
+    }
 
     // ITfCompositionSink
     STDMETHODIMP OnCompositionTerminated(TfEditCookie, ITfComposition*) {
-        if (composition_) { composition_->Release(); composition_ = nullptr; }
+        dropComposition();
         engine_.reset();
         candWin_.hide();
         return S_OK;
@@ -348,7 +407,7 @@ private:
     void apply(ITfContext* ctx);
     void loadState() {
         engine_.simplified = regGet(L"Simplified", 0) != 0;
-        setCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, regGet(L"Chinese", 1) ? 1 : 0);
+        setCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, chinese_ ? 1 : 0);
         bar_.refresh();
     }
     void clearComposition() {
@@ -361,17 +420,9 @@ private:
             dm->Release();
         }
     }
-    // A Shift press and release with no other key in between switches Chinese/English.
-    void trackShift(WPARAM w, LPARAM l) {
-        if (w == VK_SHIFT) {
-            if (!(l & 0x40000000)) shiftAlone_ = !((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000));
-        } else shiftAlone_ = false;
-    }
-    void shiftReleased(WPARAM w) {
-        if (w != VK_SHIFT) return;
-        bool fire = shiftAlone_ && !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000);
-        shiftAlone_ = false;
-        if (fire) toggleMode();
+    void noteShift(WPARAM w, LPARAM l) {
+        if (w == VK_SHIFT || w == VK_LSHIFT || w == VK_RSHIFT) { if (!(l & 0x40000000)) shiftDownTick_ = GetTickCount(); return; }
+        if (GetKeyState(VK_SHIFT) & 0x8000) { shiftComboTick_ = GetTickCount(); if (!shiftComboTick_) shiftComboTick_ = 1; }
     }
     LONG getCompartment(REFGUID g, LONG def) {
         LONG result = def;
@@ -389,7 +440,20 @@ private:
         return result;
     }
     void updateWindow();
-    void abandon() { engine_.reset(); candWin_.hide(); symWin_.hide(); caretValid_ = false; }
+    void dropComposition() { if (composition_) { composition_->Release(); composition_ = nullptr; } compositionCtx_ = nullptr; }
+    void abandon() {
+        bool had = !engine_.idle() || composition_;
+        engine_.reset(); candWin_.hide(); symWin_.hide(); caretValid_ = false;
+        if (had && composition_ && threadMgr_) {
+            // finish the pending composition in its own document; if that is not possible, forget it so typing never stalls
+            ITfDocumentMgr* dm = nullptr; ITfContext* ctx = nullptr; bool done = false;
+            if (threadMgr_->GetFocus(&dm) == S_OK && dm) {
+                if (dm->GetTop(&ctx) == S_OK && ctx) { if (ctx == compositionCtx_) { apply(ctx); done = true; } ctx->Release(); }
+                dm->Release();
+            }
+            if (!done) dropComposition();
+        }
+    }
 
     // ` opens or closes the symbol table while nothing is being composed; Esc closes it.
     bool symbolKey(WPARAM w, bool act) {
@@ -415,22 +479,13 @@ private:
         return true;
     }
 
+    // Keys pass through untouched in English mode or in fields where the application disables input methods.
+    // The Chinese/English state is our own flag: applications sometimes close the system keyboard
+    // compartment on their own (password fields, focus changes), which must not lock the user in English.
     bool isDisabled(ITfContext* ctx) {
         if (!ctx) return true;
+        if (!chinese_) return true;
         bool disabled = false;
-        if (threadMgr_) {       // keyboard closed (tray shows English): pass every key through
-            ITfCompartmentMgr* tcm = nullptr;
-            if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfCompartmentMgr, (void**)&tcm))) {
-                ITfCompartment* c = nullptr;
-                if (SUCCEEDED(tcm->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &c))) {
-                    VARIANT v; VariantInit(&v);
-                    if (c->GetValue(&v) == S_OK && v.vt == VT_I4 && v.lVal == 0) disabled = true;
-                    VariantClear(&v);
-                    c->Release();
-                }
-                tcm->Release();
-            }
-        }
         ITfCompartmentMgr* cm = nullptr;
         if (SUCCEEDED(ctx->QueryInterface(IID_ITfCompartmentMgr, (void**)&cm))) {
             ITfCompartment* c = nullptr;
@@ -442,6 +497,7 @@ private:
             }
             cm->Release();
         }
+        if (disabled && disabledLogs_ < 5) { disabledLogs_++; Log(L"input disabled by the application for this field"); }
         return disabled;
     }
     void setCompartment(REFGUID g, LONG value) {
@@ -450,7 +506,8 @@ private:
             ITfCompartment* c = nullptr;
             if (SUCCEEDED(cm->GetCompartment(g, &c))) {
                 VARIANT v; VariantInit(&v); v.vt = VT_I4; v.lVal = value;
-                c->SetValue(clientId_, &v);
+                HRESULT hr = c->SetValue(clientId_, &v);
+                if (FAILED(hr)) Log(L"compartment SetValue failed hr=0x%08lX", (unsigned long)hr);
                 c->Release();
             }
             cm->Release();
@@ -509,12 +566,17 @@ private:
     TfClientId clientId_ = TF_CLIENTID_NULL;
     DWORD threadSinkCookie_ = TF_INVALID_COOKIE;
     ITfComposition* composition_ = nullptr;
+    ITfContext* compositionCtx_ = nullptr;      // context the composition belongs to (not AddRef'd; identity only)
     KKEngine engine_;
     CandidateWindow candWin_;
     SymbolWindow symWin_;
     StatusBar bar_;
     DWORD focusSinkCookie_ = TF_INVALID_COOKIE;
     bool shiftAlone_ = false;
+    bool chinese_ = true;
+    int disabledLogs_ = 0;
+    int keyLogs_ = 0;
+    DWORD shiftDownTick_ = 0, shiftComboTick_ = 0;
     RECT caret_ = {0, 0, 0, 0};
     bool caretValid_ = false;
 };
@@ -544,7 +606,8 @@ void TextService::apply(ITfContext* ctx) {
     engine_.commit.clear();
     EditSession* es = new EditSession(this, ctx, commit, comp);
     HRESULT hr = E_FAIL;
-    ctx->RequestEditSession(clientId_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    HRESULT r = ctx->RequestEditSession(clientId_, es, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    if (FAILED(r) || FAILED(hr)) Log(L"RequestEditSession failed r=0x%08lX hr=0x%08lX commit=%d comp=%d", (unsigned long)r, (unsigned long)hr, (int)commit.size(), (int)comp.size());
     es->Release();
 }
 
@@ -559,6 +622,10 @@ static void collapseToEnd(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
 }
 
 HRESULT TextService::doEdit(TfEditCookie ec, ITfContext* ctx, const std::wstring& commit, const std::wstring& comp) {
+    if (composition_ && compositionCtx_ != ctx) {
+        Log(L"stale composition from another document dropped");
+        dropComposition();
+    }
     auto startComposition = [&]() -> bool {
         if (composition_) return true;
         bool ok = false;
@@ -566,7 +633,9 @@ HRESULT TextService::doEdit(TfEditCookie ec, ITfContext* ctx, const std::wstring
         if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, (void**)&ias)) &&
             SUCCEEDED(ctx->QueryInterface(IID_ITfContextComposition, (void**)&cc)) &&
             SUCCEEDED(ias->InsertTextAtSelection(ec, TF_IAS_QUERYONLY, nullptr, 0, &range)) && range) {
-            if (SUCCEEDED(cc->StartComposition(ec, range, static_cast<ITfCompositionSink*>(this), &composition_)) && composition_) ok = true;
+            HRESULT hr = cc->StartComposition(ec, range, static_cast<ITfCompositionSink*>(this), &composition_);
+            if (SUCCEEDED(hr) && composition_) { ok = true; compositionCtx_ = ctx; }
+            else Log(L"StartComposition failed hr=0x%08lX", (unsigned long)hr);
         }
         if (range) range->Release();
         if (cc) cc->Release();
@@ -576,13 +645,14 @@ HRESULT TextService::doEdit(TfEditCookie ec, ITfContext* ctx, const std::wstring
     auto setText = [&](const std::wstring& t) {
         ITfRange* r = nullptr;
         if (composition_ && SUCCEEDED(composition_->GetRange(&r)) && r) {
-            r->SetText(ec, 0, t.c_str(), (LONG)t.size());
+            HRESULT hr = r->SetText(ec, 0, t.c_str(), (LONG)t.size());
+            if (FAILED(hr)) Log(L"SetText failed hr=0x%08lX", (unsigned long)hr);
             collapseToEnd(ec, ctx, r);
             r->Release();
         }
     };
     auto endComposition = [&]() {
-        if (composition_) { ITfComposition* c = composition_; composition_ = nullptr; c->EndComposition(ec); c->Release(); }
+        if (composition_) { ITfComposition* c = composition_; composition_ = nullptr; compositionCtx_ = nullptr; c->EndComposition(ec); c->Release(); }
     };
 
     if (!commit.empty()) {
