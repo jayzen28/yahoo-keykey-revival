@@ -1,6 +1,6 @@
-# Yahoo! KeyKey Revival — 奇摩注音（TSF 版）
+# Yahoo! KeyKey Revival — 奇摩注音輸入法（TSF 版）
 
-以 Yahoo! 奇摩輸入法（KeyKey）開源原始碼為基礎，重新實作的 Windows 傳統注音（ㄅ半）輸入法。
+以 Yahoo! 奇摩輸入法（KeyKey）開源原始碼為基礎，重新實作的 Windows 注音輸入法（傳統注音／ㄅ半）。
 
 > 本專案為非官方作品，與 Yahoo! Inc. 及奇摩無任何關聯，亦未獲其背書。
 
